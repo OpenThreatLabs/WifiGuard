@@ -1,3 +1,6 @@
+mod oui;
+mod storage;
+
 use axum::{
     extract::{Path, State},
     http::Method,
@@ -27,21 +30,21 @@ struct AccessPoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct BaselineEntry {
-    ssid: String,
-    bssid: String,
-    encryption: String,
-    added_at: String,
+pub struct BaselineEntry {
+    pub ssid: String,
+    pub bssid: String,
+    pub encryption: String,
+    pub added_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Alert {
-    id: String,
-    timestamp: String,
-    severity: String,
-    ssid: String,
-    bssid: String,
-    message: String,
+pub struct Alert {
+    pub id: String,
+    pub timestamp: String,
+    pub severity: String,
+    pub ssid: String,
+    pub bssid: String,
+    pub message: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,7 +71,12 @@ type SharedState = Arc<Mutex<AppState>>;
 
 #[tokio::main]
 async fn main() {
-    let state: SharedState = Arc::new(Mutex::new(AppState::default()));
+    let loaded = storage::load_data();
+    let state: SharedState = Arc::new(Mutex::new(AppState {
+        baseline: loaded.baseline,
+        alerts: loaded.alerts,
+        sim_evil_twin: None,
+    }));
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -191,6 +199,7 @@ async fn add_baseline(
     };
     let mut guard = state.lock().unwrap();
     guard.baseline.insert(entry.bssid.clone(), entry.clone());
+    storage::save_data(&guard.baseline, &guard.alerts);
     Json(entry)
 }
 
@@ -200,6 +209,9 @@ async fn remove_baseline(
 ) -> Json<serde_json::Value> {
     let mut guard = state.lock().unwrap();
     let removed = guard.baseline.remove(&bssid.to_lowercase()).is_some();
+    if removed {
+        storage::save_data(&guard.baseline, &guard.alerts);
+    }
     Json(serde_json::json!({ "removed": removed }))
 }
 
@@ -298,7 +310,7 @@ fn make_ap(ssid: &str, bssid: &str, signal: u8, channel: &str, enc: &str) -> Acc
         signal_percent: signal,
         channel: channel.to_string(),
         encryption: enc.to_string(),
-        vendor: "Standard OUI".to_string(),
+        vendor: oui::lookup_vendor(bssid),
         risk_score: 0,
         status: "UNKNOWN".to_string(),
         reasons: Vec::new(),
