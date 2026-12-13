@@ -1,4 +1,5 @@
 mod oui;
+mod scanner;
 mod storage;
 
 use axum::{
@@ -17,16 +18,16 @@ use std::{
 use tower_http::cors::{Any, CorsLayer};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct AccessPoint {
-    ssid: String,
-    bssid: String,
-    signal_percent: u8,
-    channel: String,
-    encryption: String,
-    vendor: String,
-    risk_score: u8,
-    status: String,
-    reasons: Vec<String>,
+pub struct AccessPoint {
+    pub ssid: String,
+    pub bssid: String,
+    pub signal_percent: u8,
+    pub channel: String,
+    pub encryption: String,
+    pub vendor: String,
+    pub risk_score: u8,
+    pub status: String,
+    pub reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,7 +105,7 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 async fn scan_networks(State(state): State<SharedState>) -> Json<Vec<AccessPoint>> {
-    let mut aps = scan_windows_wifi();
+    let mut aps = scanner::scan_wifi();
 
     let mut guard = state.lock().unwrap();
     if let Some(sim) = &guard.sim_evil_twin {
