@@ -1,4 +1,6 @@
+mod detector;
 mod oui;
+mod report;
 mod scanner;
 mod storage;
 
@@ -90,6 +92,7 @@ async fn main() {
         .route("/api/baseline", get(get_baseline).post(add_baseline))
         .route("/api/baseline/:bssid", delete(remove_baseline))
         .route("/api/alerts", get(get_alerts))
+        .route("/api/report", get(export_report))
         .route("/api/simulate", post(toggle_simulation))
         .layer(cors)
         .with_state(state);
@@ -112,73 +115,9 @@ async fn scan_networks(State(state): State<SharedState>) -> Json<Vec<AccessPoint
         aps.push(sim.clone());
     }
 
-    let mut ssid_to_trusted: HashMap<String, Vec<BaselineEntry>> = HashMap::new();
-    for entry in guard.baseline.values() {
-        ssid_to_trusted
-            .entry(entry.ssid.clone())
-            .or_default()
-            .push(entry.clone());
-    }
-
-    let now = Utc::now().to_rfc3339();
-    for ap in &mut aps {
-        let bssid_key = ap.bssid.to_lowercase();
-        let mut reasons = Vec::new();
-        let mut risk: u8 = 0;
-
-        if let Some(trusted_entry) = guard.baseline.get(&bssid_key) {
-            if trusted_entry.encryption != ap.encryption {
-                risk = risk.saturating_add(75);
-                reasons.push(format!(
-                    "Encryption changed: {} -> {}",
-                    trusted_entry.encryption, ap.encryption
-                ));
-                ap.status = "DOWNGRADE".to_string();
-            } else {
-                ap.status = "TRUSTED".to_string();
-            }
-        } else if let Some(trusted_list) = ssid_to_trusted.get(&ap.ssid) {
-            risk = risk.saturating_add(90);
-            reasons.push(format!(
-                "Evil-Twin detected: SSID '{}' broadcast from untrusted BSSID {}",
-                ap.ssid, ap.bssid
-            ));
-            if let Some(first) = trusted_list.first() {
-                if first.encryption != ap.encryption {
-                    risk = risk.saturating_add(10);
-                    reasons.push(format!(
-                        "Encryption mismatch: expected {}, got {}",
-                        first.encryption, ap.encryption
-                    ));
-                }
-            }
-            ap.status = "EVIL_TWIN".to_string();
-
-            guard.alerts.insert(
-                0,
-                Alert {
-                    id: format!("{}-{}", ap.bssid, now),
-                    timestamp: now.clone(),
-                    severity: "CRITICAL".to_string(),
-                    ssid: ap.ssid.clone(),
-                    bssid: ap.bssid.clone(),
-                    message: reasons.join(" | "),
-                },
-            );
-            guard.alerts.truncate(50);
-        } else {
-            if ap.encryption.eq_ignore_ascii_case("Open") {
-                risk = risk.saturating_add(40);
-                reasons.push("Open / unencrypted network".to_string());
-            } else {
-                risk = 10;
-            }
-            ap.status = "UNKNOWN".to_string();
-        }
-
-        ap.risk_score = risk.min(100);
-        ap.reasons = reasons;
-    }
+    let mut alerts = guard.alerts.clone();
+    detector::analyze_networks(&mut aps, &guard.baseline, &mut alerts);
+    guard.alerts = alerts;
 
     Json(aps)
 }
@@ -219,6 +158,11 @@ async fn remove_baseline(
 async fn get_alerts(State(state): State<SharedState>) -> Json<Vec<Alert>> {
     let guard = state.lock().unwrap();
     Json(guard.alerts.clone())
+}
+
+async fn export_report(State(state): State<SharedState>) -> String {
+    let guard = state.lock().unwrap();
+    report::generate_csv_report(&guard.baseline, &guard.alerts)
 }
 
 async fn toggle_simulation(
