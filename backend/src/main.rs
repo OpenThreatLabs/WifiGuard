@@ -1,3 +1,4 @@
+mod defense;
 mod detector;
 mod oui;
 mod report;
@@ -14,7 +15,6 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    process::Command,
     sync::{Arc, Mutex},
 };
 use tower_http::cors::{Any, CorsLayer};
@@ -93,6 +93,8 @@ async fn main() {
         .route("/api/baseline/:bssid", delete(remove_baseline))
         .route("/api/alerts", get(get_alerts))
         .route("/api/report", get(export_report))
+        .route("/api/connection", get(get_connection))
+        .route("/api/disconnect", post(disconnect_network))
         .route("/api/simulate", post(toggle_simulation))
         .layer(cors)
         .with_state(state);
@@ -165,6 +167,35 @@ async fn export_report(State(state): State<SharedState>) -> String {
     report::generate_csv_report(&guard.baseline, &guard.alerts)
 }
 
+async fn get_connection(State(state): State<SharedState>) -> Json<serde_json::Value> {
+    let info = defense::current_connection();
+    let guard = state.lock().unwrap();
+    let trust_status = if !info.connected {
+        "DISCONNECTED"
+    } else if guard.baseline.contains_key(&info.bssid) {
+        "TRUSTED"
+    } else if guard.baseline.values().any(|b| b.ssid == info.ssid) {
+        "EVIL_TWIN"
+    } else {
+        "UNKNOWN"
+    };
+    Json(serde_json::json!({
+        "connected": info.connected,
+        "ssid": info.ssid,
+        "bssid": info.bssid,
+        "signal_percent": info.signal_percent,
+        "channel": info.channel,
+        "status": trust_status
+    }))
+}
+
+async fn disconnect_network() -> Json<serde_json::Value> {
+    match defense::disconnect_wifi() {
+        Ok(message) => Json(serde_json::json!({ "disconnected": true, "message": message })),
+        Err(error) => Json(serde_json::json!({ "disconnected": false, "error": error })),
+    }
+}
+
 async fn toggle_simulation(
     State(state): State<SharedState>,
     Json(req): Json<SimulateRequest>,
@@ -194,70 +225,4 @@ async fn toggle_simulation(
         guard.sim_evil_twin = None;
     }
     Json(serde_json::json!({ "simulation_active": req.active }))
-}
-
-fn scan_windows_wifi() -> Vec<AccessPoint> {
-    let output = Command::new("netsh")
-        .args(["wlan", "show", "networks", "mode=bssid"])
-        .output();
-
-    let Ok(out) = output else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_netsh_output(&text)
-}
-
-fn parse_netsh_output(text: &str) -> Vec<AccessPoint> {
-    let mut aps = Vec::new();
-    let mut current_ssid = String::new();
-    let mut current_enc = "Unknown".to_string();
-    let mut current_bssid = String::new();
-    let mut current_signal: u8 = 0;
-    let mut current_channel = "?".to_string();
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.starts_with("SSID ") && line.contains(':') {
-            if !current_bssid.is_empty() {
-                aps.push(make_ap(&current_ssid, &current_bssid, current_signal, &current_channel, &current_enc));
-                current_bssid.clear();
-            }
-            current_ssid = line.split_once(':').map(|x| x.1.trim()).unwrap_or("").to_string();
-        } else if line.starts_with("Authentication") {
-            current_enc = line.split_once(':').map(|x| x.1.trim()).unwrap_or("Unknown").to_string();
-        } else if line.starts_with("BSSID ") {
-            if !current_bssid.is_empty() {
-                aps.push(make_ap(&current_ssid, &current_bssid, current_signal, &current_channel, &current_enc));
-            }
-            current_bssid = line.split_once(':').map(|x| x.1.trim()).unwrap_or("").to_string();
-            current_signal = 0;
-            current_channel = "?".to_string();
-        } else if line.starts_with("Signal") {
-            if let Some((_, val)) = line.split_once(':') {
-                current_signal = val.trim().trim_end_matches('%').parse::<u8>().unwrap_or(0);
-            }
-        } else if line.starts_with("Channel") {
-            current_channel = line.split_once(':').map(|x| x.1.trim()).unwrap_or("?").to_string();
-        }
-    }
-
-    if !current_bssid.is_empty() {
-        aps.push(make_ap(&current_ssid, &current_bssid, current_signal, &current_channel, &current_enc));
-    }
-    aps
-}
-
-fn make_ap(ssid: &str, bssid: &str, signal: u8, channel: &str, enc: &str) -> AccessPoint {
-    AccessPoint {
-        ssid: if ssid.is_empty() { "<Hidden SSID>".to_string() } else { ssid.to_string() },
-        bssid: bssid.to_string(),
-        signal_percent: signal,
-        channel: channel.to_string(),
-        encryption: enc.to_string(),
-        vendor: oui::lookup_vendor(bssid),
-        risk_score: 0,
-        status: "UNKNOWN".to_string(),
-        reasons: Vec::new(),
-    }
 }
