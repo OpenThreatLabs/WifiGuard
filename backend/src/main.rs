@@ -1,5 +1,6 @@
 mod defense;
 mod detector;
+mod history;
 mod oui;
 mod report;
 mod scanner;
@@ -7,7 +8,7 @@ mod storage;
 
 use axum::{
     extract::{Path, State},
-    http::Method,
+    http::{Method, StatusCode},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -67,6 +68,7 @@ struct SimulateRequest {
 struct AppState {
     baseline: HashMap<String, BaselineEntry>,
     alerts: Vec<Alert>,
+    history: HashMap<String, history::ApHistory>,
     sim_evil_twin: Option<AccessPoint>,
 }
 
@@ -78,6 +80,7 @@ async fn main() {
     let state: SharedState = Arc::new(Mutex::new(AppState {
         baseline: loaded.baseline,
         alerts: loaded.alerts,
+        history: HashMap::new(),
         sim_evil_twin: None,
     }));
 
@@ -92,6 +95,8 @@ async fn main() {
         .route("/api/baseline", get(get_baseline).post(add_baseline))
         .route("/api/baseline/:bssid", delete(remove_baseline))
         .route("/api/alerts", get(get_alerts))
+        .route("/api/history", get(get_history))
+        .route("/api/history/:bssid", get(get_ap_history))
         .route("/api/report", get(export_report))
         .route("/api/connection", get(get_connection))
         .route("/api/disconnect", post(disconnect_network))
@@ -113,13 +118,18 @@ async fn scan_networks(State(state): State<SharedState>) -> Json<Vec<AccessPoint
     let mut aps = scanner::scan_wifi();
 
     let mut guard = state.lock().unwrap();
-    if let Some(sim) = &guard.sim_evil_twin {
+    let AppState {
+        baseline,
+        alerts,
+        history,
+        sim_evil_twin,
+    } = &mut *guard;
+    if let Some(sim) = sim_evil_twin {
         aps.push(sim.clone());
     }
 
-    let mut alerts = guard.alerts.clone();
-    detector::analyze_networks(&mut aps, &guard.baseline, &mut alerts);
-    guard.alerts = alerts;
+    detector::analyze_networks(&mut aps, baseline, alerts);
+    history::record_scan(history, &mut aps, alerts);
 
     Json(aps)
 }
@@ -160,6 +170,24 @@ async fn remove_baseline(
 async fn get_alerts(State(state): State<SharedState>) -> Json<Vec<Alert>> {
     let guard = state.lock().unwrap();
     Json(guard.alerts.clone())
+}
+
+async fn get_history(State(state): State<SharedState>) -> Json<Vec<history::ApHistory>> {
+    let guard = state.lock().unwrap();
+    Json(guard.history.values().cloned().collect())
+}
+
+async fn get_ap_history(
+    State(state): State<SharedState>,
+    Path(bssid): Path<String>,
+) -> Result<Json<history::ApHistory>, StatusCode> {
+    let guard = state.lock().unwrap();
+    guard
+        .history
+        .get(&bssid.to_lowercase())
+        .cloned()
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 async fn export_report(State(state): State<SharedState>) -> String {
