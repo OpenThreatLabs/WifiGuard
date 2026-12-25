@@ -1,6 +1,7 @@
 mod defense;
 mod detector;
 mod history;
+mod mitm;
 mod oui;
 mod report;
 mod scanner;
@@ -69,6 +70,7 @@ struct AppState {
     baseline: HashMap<String, BaselineEntry>,
     alerts: Vec<Alert>,
     history: HashMap<String, history::ApHistory>,
+    last_gateway_mac: Option<String>,
     sim_evil_twin: Option<AccessPoint>,
 }
 
@@ -81,6 +83,7 @@ async fn main() {
         baseline: loaded.baseline,
         alerts: loaded.alerts,
         history: HashMap::new(),
+        last_gateway_mac: None,
         sim_evil_twin: None,
     }));
 
@@ -100,6 +103,7 @@ async fn main() {
         .route("/api/report", get(export_report))
         .route("/api/connection", get(get_connection))
         .route("/api/disconnect", post(disconnect_network))
+        .route("/api/mitm", get(check_mitm))
         .route("/api/simulate", post(toggle_simulation))
         .layer(cors)
         .with_state(state);
@@ -222,6 +226,24 @@ async fn disconnect_network() -> Json<serde_json::Value> {
         Ok(message) => Json(serde_json::json!({ "disconnected": true, "message": message })),
         Err(error) => Json(serde_json::json!({ "disconnected": false, "error": error })),
     }
+}
+
+async fn check_mitm(State(state): State<SharedState>) -> Json<mitm::MitmReport> {
+    let previous_mac = {
+        let guard = state.lock().unwrap();
+        guard.last_gateway_mac.clone()
+    };
+    let report = mitm::run_probe(previous_mac);
+    let active_ssid = defense::current_connection().ssid;
+    let mut guard = state.lock().unwrap();
+    if let Some(mac) = &report.gateway_mac {
+        guard.last_gateway_mac = Some(mac.clone());
+    }
+    if let Some(alert) = mitm::build_alert(&report, &active_ssid) {
+        guard.alerts.insert(0, alert);
+        guard.alerts.truncate(50);
+    }
+    Json(report)
 }
 
 async fn toggle_simulation(
