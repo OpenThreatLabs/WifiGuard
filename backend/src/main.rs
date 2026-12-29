@@ -3,6 +3,7 @@ mod detector;
 mod history;
 mod mitm;
 mod oui;
+mod policy;
 mod report;
 mod scanner;
 mod storage;
@@ -71,6 +72,8 @@ struct AppState {
     alerts: Vec<Alert>,
     history: HashMap<String, history::ApHistory>,
     last_gateway_mac: Option<String>,
+    policy: policy::DefensePolicy,
+    last_policy_action: Option<policy::PolicyAction>,
     sim_evil_twin: Option<AccessPoint>,
 }
 
@@ -84,6 +87,8 @@ async fn main() {
         alerts: loaded.alerts,
         history: HashMap::new(),
         last_gateway_mac: None,
+        policy: policy::DefensePolicy::default(),
+        last_policy_action: None,
         sim_evil_twin: None,
     }));
 
@@ -103,6 +108,8 @@ async fn main() {
         .route("/api/report", get(export_report))
         .route("/api/connection", get(get_connection))
         .route("/api/disconnect", post(disconnect_network))
+        .route("/api/policy", get(get_policy).post(update_policy))
+        .route("/api/policy/status", get(get_policy_status))
         .route("/api/mitm", get(check_mitm))
         .route("/api/simulate", post(toggle_simulation))
         .layer(cors)
@@ -120,20 +127,56 @@ async fn health() -> Json<serde_json::Value> {
 
 async fn scan_networks(State(state): State<SharedState>) -> Json<Vec<AccessPoint>> {
     let mut aps = scanner::scan_wifi();
+    let conn = defense::current_connection();
 
-    let mut guard = state.lock().unwrap();
-    let AppState {
-        baseline,
-        alerts,
-        history,
-        sim_evil_twin,
-    } = &mut *guard;
-    if let Some(sim) = sim_evil_twin {
-        aps.push(sim.clone());
+    let decision = {
+        let mut guard = state.lock().unwrap();
+        let AppState {
+            baseline,
+            alerts,
+            history,
+            policy,
+            sim_evil_twin,
+            ..
+        } = &mut *guard;
+        if let Some(sim) = sim_evil_twin {
+            aps.push(sim.clone());
+        }
+
+        detector::analyze_networks(&mut aps, baseline, alerts);
+        history::record_scan(history, &mut aps, alerts);
+        policy::evaluate(policy, &aps, &conn)
+    };
+
+    if let Some(decision) = decision {
+        if decision.should_disconnect {
+            let (disconnected, outcome) = match defense::disconnect_wifi() {
+                Ok(msg) => (
+                    true,
+                    if msg.is_empty() {
+                        "Auto-disconnected from threat".to_string()
+                    } else {
+                        msg
+                    },
+                ),
+                Err(err) => (false, format!("Auto-disconnect failed: {}", err)),
+            };
+            let action = policy::build_action(&decision, disconnected, outcome);
+            let alert = policy::build_alert(&action);
+            let mut guard = state.lock().unwrap();
+            guard.alerts.insert(0, alert);
+            guard.alerts.truncate(50);
+            guard.last_policy_action = Some(action);
+        } else {
+            let action = policy::build_action(
+                &decision,
+                false,
+                "Warning only (auto-disconnect disabled or rule matched warning)".to_string(),
+            );
+            let mut guard = state.lock().unwrap();
+            guard.last_policy_action = Some(action);
+        }
     }
-
-    detector::analyze_networks(&mut aps, baseline, alerts);
-    history::record_scan(history, &mut aps, alerts);
 
     Json(aps)
 }
@@ -226,6 +269,26 @@ async fn disconnect_network() -> Json<serde_json::Value> {
         Ok(message) => Json(serde_json::json!({ "disconnected": true, "message": message })),
         Err(error) => Json(serde_json::json!({ "disconnected": false, "error": error })),
     }
+}
+
+async fn get_policy(State(state): State<SharedState>) -> Json<policy::DefensePolicy> {
+    let guard = state.lock().unwrap();
+    Json(guard.policy.clone())
+}
+
+async fn update_policy(
+    State(state): State<SharedState>,
+    Json(mut req): Json<policy::DefensePolicy>,
+) -> Json<policy::DefensePolicy> {
+    req.sanitize();
+    let mut guard = state.lock().unwrap();
+    guard.policy = req.clone();
+    Json(req)
+}
+
+async fn get_policy_status(State(state): State<SharedState>) -> Json<Option<policy::PolicyAction>> {
+    let guard = state.lock().unwrap();
+    Json(guard.last_policy_action.clone())
 }
 
 async fn check_mitm(State(state): State<SharedState>) -> Json<mitm::MitmReport> {
