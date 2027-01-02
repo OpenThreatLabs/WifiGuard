@@ -1,3 +1,4 @@
+mod audit;
 mod defense;
 mod detector;
 mod history;
@@ -110,6 +111,7 @@ async fn main() {
         .route("/api/disconnect", post(disconnect_network))
         .route("/api/policy", get(get_policy).post(update_policy))
         .route("/api/policy/status", get(get_policy_status))
+        .route("/api/audit", get(audit_networks))
         .route("/api/mitm", get(check_mitm))
         .route("/api/simulate", post(toggle_simulation))
         .layer(cors)
@@ -289,6 +291,17 @@ async fn update_policy(
 async fn get_policy_status(State(state): State<SharedState>) -> Json<Option<policy::PolicyAction>> {
     let guard = state.lock().unwrap();
     Json(guard.last_policy_action.clone())
+}
+
+async fn audit_networks(State(state): State<SharedState>) -> Json<audit::AuditSummary> {
+    let mut aps = scanner::scan_wifi();
+    let guard = state.lock().unwrap();
+    if let Some(sim) = &guard.sim_evil_twin {
+        aps.push(sim.clone());
+    }
+    let mut scratch_alerts = Vec::new();
+    detector::analyze_networks(&mut aps, &guard.baseline, &mut scratch_alerts);
+    Json(audit::audit_networks(&aps, &guard.baseline))
 }
 
 async fn check_mitm(State(state): State<SharedState>) -> Json<mitm::MitmReport> {
